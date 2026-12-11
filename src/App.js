@@ -716,8 +716,8 @@ export default function App() {
             </div>
           </div>
           <div className="flex space-x-1 pb-0 overflow-x-auto hide-scrollbar">
-            {[{id:'towatch', label:'待看清單', icon:Icons.List}, {id:'seasonal', label:'各季新番', icon:Icons.Folder}, {id:'history', label:'觀看紀錄', icon:Icons.Clock}].map(tab => (
-              <button key={tab.id} aria-current={activeTab===tab.id ? "page" : undefined} onClick={()=>{setActiveTab(tab.id);window.scrollTo(0,0)}} className={`flex-1 flex items-center justify-center gap-1 py-2.5 rounded-t-lg text-sm font-medium transition-colors ${activeTab===tab.id ? 'bg-[#f9fafb] text-indigo-600' : 'text-indigo-100 hover:bg-white/10'}`}>
+            {[{id:'towatch', label:'待看清單', icon:Icons.List}, {id:'seasonal', label:'各季新番', icon:Icons.Folder}, {id:'history', label:'觀看紀錄', icon:Icons.Clock}, {id:'news', label:'新番資訊', icon:Icons.PlayCircle}].map(tab => (
+              <button key={tab.id} aria-current={activeTab===tab.id ? "page" : undefined} onClick={()=>{setActiveTab(tab.id);window.scrollTo(0,0)}} className={`flex-1 flex items-center justify-center gap-1 py-2.5 rounded-t-lg text-xs font-medium transition-colors ${activeTab===tab.id ? 'bg-[#f9fafb] text-indigo-600' : 'text-indigo-100 hover:bg-white/10'}`}>
                 <tab.icon className="w-4 h-4"/> {tab.label}
               </button>
             ))}
@@ -736,12 +736,13 @@ export default function App() {
             onEdit={(item, fid) => setEditingItem({ type: fid ? 'seasonal' : 'folder', listId: item.id, item, folderId: fid })} 
             onRate={(item)=>setRateModal({isOpen:true, item, source:'seasonal'})} />}
         
+        {activeTab === 'news' && <NewAnimeView data={data} onUpdate={updateData} dark={dark} busy={busy}/>}
         {activeTab === 'history' && <HistoryView list={data?.history || []} onUpdate={updateData} onDelete={(id, name)=>requestDelete('history', id, name)} onEdit={(item)=>setEditingItem({type:'history', listId:item.id, item})} />}
       </main>
 
       <div className="fixed bottom-2 left-0 right-0 text-center pointer-events-none pb-[env(safe-area-inset-bottom)]">
         {/* Version 3.1 */}
-        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.1 ● {sync}</span>
+        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.2 ● {sync}</span>
       </div>
 
       {showTop && <button type="button" aria-label="回到頂端" onClick={()=>window.scrollTo({top:0,behavior:'smooth'})} className="fixed right-4 z-40 bg-indigo-600 text-white rounded-full shadow-lg w-12 h-12 text-2xl" style={{bottom:'calc(2rem + env(safe-area-inset-bottom))'}}>↑</button>}
@@ -1161,4 +1162,137 @@ function EditForm({ initialData, onSave, onClose, isFolder, isHistory }) {
 function RateForm({ item, onConfirm, onCancel }) {
   const [r, setR] = useState(5); const [n, setN] = useState(item.note||'');
   return <div className="space-y-4"><div className="bg-indigo-50 p-3 rounded mb-2"><h4 className="font-bold text-indigo-900">{item.name}</h4></div><div><label className="block text-sm text-gray-600 mb-1">評價等級</label><select value={r} onChange={e=>setR(Number(e.target.value))} className="w-full border rounded p-2 outline-none">{RATING_TIERS.filter(t=>t.value!==-1).map(t=><option key={t.value} value={t.value}>{t.label}</option>)}</select></div><div><label className="block text-sm text-gray-600 mb-1">完食心得/備註</label><textarea value={n} onChange={e=>setN(e.target.value)} className="w-full border rounded p-2 h-24 resize-none outline-none focus:ring-2 focus:ring-indigo-100" placeholder="寫點什麼..." /></div><div className="flex gap-2 pt-2"><button onClick={onCancel} className="flex-1 py-2.5 bg-gray-100 text-gray-600 rounded font-bold hover:bg-gray-200">取消</button><button onClick={()=>onConfirm(r,n)} className="flex-1 py-2.5 bg-indigo-600 text-white rounded font-bold hover:bg-indigo-700 shadow">確認提交</button></div></div>;
+}
+
+const BGM = 'https://api.bgm.tv';
+const seasonNames = ['冬季','春季','夏季','秋季'];
+const taipeiDate = () => new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+const dateKey = (y,m) => y+'-'+String(m).padStart(2,'0')+'-01';
+const cacheRead = key => {try{return JSON.parse(localStorage.getItem(key)||'null')}catch{return null}};
+const cacheWrite = (key,value) => {try{localStorage.setItem(key,JSON.stringify(value))}catch{}};
+async function bgmRequest(path, options={}) {
+  const res=await fetch(BGM+path,options);
+  if(!res.ok) throw new Error('Bangumi HTTP '+res.status);
+  return res.json();
+}
+function NewAnimeView({data,onUpdate,dark,busy}) {
+  const now=new Date();
+  const [season,setSeason]=useState(now.getFullYear()+'-'+Math.floor(now.getMonth()/3));
+  const [year,quarter]=season.split('-').map(Number);
+  const [rows,setRows]=useState([]);
+  const [details,setDetails]=useState({});
+  const [query,setQuery]=useState('');
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState('');
+  const [stamp,setStamp]=useState(null);
+  const [refresh,setRefresh]=useState(0);
+  const [message,setMessage]=useState('');
+  const seasonKey=year+'-'+quarter;
+  const month=quarter*3+1;
+  const start=dateKey(year,month);
+  const end=quarter===3?dateKey(year+1,1):dateKey(year,month+3);
+  useEffect(()=>{
+    let alive=true;
+    const controller=new AbortController();
+    const key='anime_bgm_season_v3_'+seasonKey;
+    const cached=cacheRead(key);
+    setRows(cached?.rows||[]);setStamp(cached?.stamp||null);setDetails({});setMessage('');setError('');
+    if(cached && Date.now()-cached.stamp<86400000 && !refresh){setLoading(false);return ()=>controller.abort()}
+    setLoading(true);
+    (async()=>{
+      const result=[];
+      for(let offset=0;offset<1000;offset+=50){
+        const page=await bgmRequest('/v0/search/subjects?limit=50&offset='+offset,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keyword:'',sort:'heat',filter:{type:[2],air_date:['>='+start,'<'+end],nsfw:false}}),signal:controller.signal});
+        if(!Array.isArray(page.data))throw new Error('新番資料格式異常');
+        result.push(...page.data);
+        if(page.data.length<50 || result.length>=page.total)break;
+      }
+      let calendar=[];
+      try{calendar=await bgmRequest('/calendar',{signal:controller.signal})}catch(e){if(alive)setError('跨季續播資訊暫時無法取得：'+e.message)}
+      const map=new Map(result.map(a=>[a.id,{...a,cross:false}]));
+      if(Array.isArray(calendar))calendar.forEach(group=>(group.items||[]).forEach(a=>{
+        const date=a.air_date||a.date||'';
+        const old=map.get(a.id);
+        if(old)map.set(a.id,{...a,...old,weekday:group.weekday?.id});
+        else if(date && date<start && start<=taipeiDate() && taipeiDate()<end)map.set(a.id,{...a,cross:true,weekday:group.weekday?.id});
+      }));
+      const items=[...map.values()];
+      if(alive){setRows(items);setStamp(Date.now());cacheWrite(key,{rows:items,stamp:Date.now()});}
+    })().catch(e=>{if(alive)setError(e.message+'；若有快取將保留舊資料')}).finally(()=>{if(alive)setLoading(false)});
+    return ()=>{alive=false;controller.abort()};
+  },[seasonKey,start,end,refresh]);
+  const nameOf=a=>a.name_cn||a.name||'未命名';
+  const matches=(i,a)=>i.bangumiId===a.id||[a.name,a.name_cn].filter(Boolean).some(n=>normalize(i.name)===normalize(n));
+  const visible=rows.filter(a=>!query||[a.name,a.name_cn].some(n=>n&&n.toLowerCase().includes(query.toLowerCase()))).sort((a,b)=>String(a.date||a.air_date||'9999').localeCompare(String(b.date||b.air_date||'9999')));
+  const loadTotal=async a=>{
+    const key='anime_bgm_total_v1_'+a.id;
+    const cached=cacheRead(key);
+    if(cached&&Date.now()-cached.stamp<86400000){setDetails(p=>({...p,[a.id]:cached.value}));return}
+    setDetails(p=>({...p,[a.id]:{loading:true}}));
+    try {
+      const subject=await bgmRequest('/v0/subjects/'+a.id);
+      const value={total:Number(subject.eps)>0?Number(subject.eps):null};
+      cacheWrite(key,{stamp:Date.now(),value});setDetails(p=>({...p,[a.id]:value}));
+    }catch(e){setDetails(p=>({...p,[a.id]:{error:e.message}}))}
+  };
+  const yourAnimesUrl='https://youranimes.tw/bangumi/'+year+String(month).padStart(2,'0');
+  const toItem=a=>({id:'bgm-'+a.id,name:nameOf(a),bangumiId:a.id,note:'',isCrossSeason:!!a.cross});
+  const addWatch=async a=>{
+    if(await onUpdate(prev=>({...prev,toWatch:prev.toWatch.some(i=>matches(i,a))?prev.toWatch:[toItem(a),...prev.toWatch]})))setMessage('已加入待看清單');
+  };
+  const folderName=year+' '+seasonNames[quarter].slice(0,1);
+  const folderMatches=f=>{
+    const n=f.name.replace(/[\s/年季季度番動畫动漫_-]/g,'');
+    return [year+seasonNames[quarter].slice(0,1),year+month+'月'].includes(n);
+  };
+  const importOne=async a=>{
+    if(await onUpdate(prev=>{
+      const existing=prev.seasonal.find(f=>f.name===folderName)||prev.seasonal.find(folderMatches);
+      if(existing?.items.some(i=>matches(i,a)))return prev;
+      const item=toItem(a);
+      return {...prev,seasonal:existing?prev.seasonal.map(f=>f.id===existing.id?{...f,items:[...f.items,item]}:f):[{id:'bgm-season-'+seasonKey,name:folderName,items:[item]},...prev.seasonal]};
+    }))setMessage('已匯入 '+folderName+'：'+nameOf(a));
+  };
+  return <section className="space-y-3 pb-10">
+    <div className="bg-white rounded-lg border p-3 space-y-3">
+      <div className="flex gap-2 items-center">
+        <select aria-label="年份及季度" className="border rounded p-2 flex-1 min-w-0" value={season} onChange={e=>{setRows([]);setDetails({});setSeason(e.target.value)}}>{Array.from({length:16},(_,i)=>now.getFullYear()+3-i).flatMap(y=>[3,2,1,0].map(q=><option key={y+'-'+q} value={y+'-'+q}>{y}/{seasonNames[q]}</option>))}</select>
+        <button disabled={loading} onClick={()=>setRefresh(v=>v+1)} className="ml-auto bg-indigo-600 text-white rounded p-2 text-sm">重新整理</button>
+      </div>
+      <input className="w-full border rounded p-2" placeholder="搜尋作品" value={query} onChange={e=>setQuery(e.target.value)}/>
+      <div className="rounded border p-3 space-y-2">
+        <p className="font-medium text-sm">繁體中文新番及台灣播放平台</p>
+        <a href={yourAnimesUrl} target="_blank" rel="noopener noreferrer" className="block bg-indigo-600 text-white rounded p-2 text-center text-sm">開啟 YourAnimes 本季新番表 ↗</a>
+        <a href="https://youranimes.tw/platforms-anime-search" target="_blank" rel="noopener noreferrer" className="block border rounded p-2 text-center text-sm">查詢台灣串流平台 ↗</a>
+        <p className="text-xs text-gray-500">YourAnimes 尚未確認公開 API；下方可匯入的清單暫由 Bangumi 提供，中文名稱可能為簡體或非台灣譯名。依首播日期排序；跨季續播僅涵蓋本季日曆提供的作品。</p>
+      </div>
+      <div className="text-xs text-gray-500">{loading?'更新中…':rows.length+' 部作品'} {stamp?'｜更新 '+new Date(stamp).toLocaleString('zh-TW'):''}</div>
+      {error&&<p role="alert" className="text-red-500 text-sm">{error}</p>}
+      {message&&<p role="status" className="text-sm">{message}</p>}
+    </div>
+    {visible.map(a=>{
+      const watched=(data.history||[]).some(i=>matches(i,a));
+      const added=(data.toWatch||[]).some(i=>matches(i,a));
+      const seasonal=(data.seasonal||[]).some(f=>folderMatches(f)&&f.items.some(i=>matches(i,a)));
+      const d=details[a.id];
+      const image=a.images?.large||a.images?.common||a.images?.medium;
+      return <article key={a.id} className={'rounded-lg border p-3 space-y-2 '+(dark?'bg-gray-100':'bg-white')}>
+        <div className="flex gap-3">
+          {image&&<img src={image} alt="" loading="lazy" className="w-20 h-28 object-cover rounded"/>}
+          <div className="flex-1 min-w-0">
+            <a className="font-bold break-words" href={'https://bgm.tv/subject/'+a.id} target="_blank" rel="noreferrer">{nameOf(a)}</a>
+            {a.name_cn&&a.name!==a.name_cn&&<p className="text-xs text-gray-500 break-words">{a.name}</p>}
+            <p className="text-sm">首播：{a.date||a.air_date||'未公布'}</p>
+            <p className="text-xs">{a.cross?'跨季連載　':''}{watched?'已觀看　':''}{added?'已加入待看　':''}{seasonal?'已加入季度':''}</p>
+            <p className="text-sm">總集數：{Number(a.eps)>0?a.eps+' 集':d?.total?d.total+' 集':d?.loading?'查詢中…':d&&!d.error?'未公布':'尚未取得'}</p>
+            {!(Number(a.eps)>0)&&(!d||d.error)&&<button className="text-xs underline" onClick={()=>loadTotal(a)}>查詢總集數</button>}
+            {d?.error&&<p className="text-xs text-red-500">總集數查詢失敗，可重試</p>}
+            <a href={yourAnimesUrl} target="_blank" rel="noopener noreferrer" className="block text-xs underline">在 YourAnimes 本季表查詢播放平台 ↗</a>
+          </div>
+        </div>
+        <div className="flex items-center gap-2"><button disabled={busy||added} className="flex-1 bg-indigo-600 text-white rounded p-2 text-sm disabled:opacity-40" onClick={()=>addWatch(a)}>{added?'已加入待看':'＋待看清單'}</button><button disabled={busy||seasonal} className="flex-1 border border-indigo-500 rounded p-2 text-sm disabled:opacity-40" onClick={()=>importOne(a)}>{seasonal?'已匯入本季':'匯入各季新番'}</button></div>
+      </article>;
+    })}
+    {!loading&&!visible.length&&<p className="text-center text-gray-500">目前沒有符合條件的作品</p>}
+  </section>;
 }
