@@ -1178,11 +1178,10 @@ async function bgmRequest(path, options={}) {
 }
 function NewAnimeView({data,onUpdate,dark,busy}) {
   const now=new Date();
-  const [year,setYear]=useState(now.getFullYear());
-  const [quarter,setQuarter]=useState(Math.floor(now.getMonth()/3));
+  const [season,setSeason]=useState(now.getFullYear()+'-'+Math.floor(now.getMonth()/3));
+  const [year,quarter]=season.split('-').map(Number);
   const [rows,setRows]=useState([]);
   const [details,setDetails]=useState({});
-  const [selected,setSelected]=useState([]);
   const [sort,setSort]=useState('popular');
   const [day,setDay]=useState('all');
   const [query,setQuery]=useState('');
@@ -1190,9 +1189,7 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
   const [error,setError]=useState('');
   const [stamp,setStamp]=useState(null);
   const [refresh,setRefresh]=useState(0);
-  const [folder,setFolder]=useState('');
   const [message,setMessage]=useState('');
-  const [detailBusy,setDetailBusy]=useState({});
   const seasonKey=year+'-'+quarter;
   const month=quarter*3+1;
   const start=dateKey(year,month);
@@ -1202,7 +1199,7 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
     const controller=new AbortController();
     const key='anime_bgm_season_v1_'+seasonKey;
     const cached=cacheRead(key);
-    setRows(cached?.rows||[]);setStamp(cached?.stamp||null);setSelected([]);setDetails({});setError('');
+    setRows(cached?.rows||[]);setStamp(cached?.stamp||null);setDetails({});setMessage('');setError('');
     if(cached && Date.now()-cached.stamp<21600000 && !refresh){setLoading(false);return ()=>controller.abort()}
     setLoading(true);
     (async()=>{
@@ -1232,48 +1229,65 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
   const score=a=>Number(a.rating?.score)||0;
   const popularity=a=>Number(a.rating?.total)||0;
   const visible=rows.filter(a=>(day==='all'||Number(day)===Number(a.weekday))&&(!query||[a.name,a.name_cn].some(n=>n&&n.toLowerCase().includes(query.toLowerCase())))).sort((a,b)=>sort==='score'?score(b)-score(a):sort==='date'?String(a.date||a.air_date||'9999').localeCompare(String(b.date||b.air_date||'9999')):popularity(b)-popularity(a));
-  const loadDetails=async a=>{
-    const key='anime_bgm_ep_v1_'+a.id;
-    const cached=cacheRead(key);
-    if(cached&&Date.now()-cached.stamp<3600000){setDetails(p=>({...p,[a.id]:cached.value}));return}
-    setDetailBusy(p=>({...p,[a.id]:true}));
-    try{
-      const subject=await bgmRequest('/v0/subjects/'+a.id);
-      const episodes=[];
-      for(let offset=0;offset<1000;offset+=100){
-        const page=await bgmRequest('/v0/episodes?subject_id='+a.id+'&type=0&limit=100&offset='+offset);
-        if(!Array.isArray(page.data))throw new Error('集數格式異常');
-        episodes.push(...page.data);
-        if(page.data.length<100||episodes.length>=page.total)break;
+  // Fetch episode metadata progressively, with a small concurrency limit.
+  useEffect(()=>{
+    if(!rows.length)return;
+    let alive=true;
+    const controller=new AbortController();
+    const queue=[...rows];
+    const worker=async()=>{
+      while(alive&&queue.length){
+        const a=queue.shift();
+        const key='anime_bgm_ep_v2_'+a.id;
+        const cached=cacheRead(key);
+        if(cached && Date.now()-cached.stamp<3600000 && !refresh){
+          if(alive)setDetails(p=>({...p,[a.id]:cached.value}));
+          continue;
+        }
+        try{
+          const subject=await bgmRequest('/v0/subjects/'+a.id,{signal:controller.signal});
+          const episodes=[];
+          for(let offset=0;offset<1000;offset+=100){
+            const page=await bgmRequest('/v0/episodes?subject_id='+a.id+'&type=0&limit=100&offset='+offset,{signal:controller.signal});
+            if(!Array.isArray(page.data))throw new Error('集數格式異常');
+            episodes.push(...page.data);
+            if(page.data.length<100||episodes.length>=page.total)break;
+          }
+          const today=taipeiDate();
+          const dated=episodes.filter(e=>/^\d{4}-\d{2}-\d{2}$/.test(e.airdate||''));
+          const aired=dated.filter(e=>e.airdate<today);
+          const next=dated.filter(e=>e.airdate>=today).sort((x,y)=>x.airdate.localeCompare(y.airdate))[0];
+          const debut=subject.date||a.date||a.air_date;
+          const value={aired:debut&&debut>today?0:dated.length?aired.length:null,total:subject.eps||subject.total_episodes||null,next:next?.airdate||null};
+          if(alive){cacheWrite(key,{stamp:Date.now(),value});setDetails(p=>({...p,[a.id]:value}));}
+        }catch(e){if(alive)setDetails(p=>({...p,[a.id]:cached?.value||{error:e.message}}))}
+        if(alive)await new Promise(resolve=>setTimeout(resolve,350));
       }
-      const today=taipeiDate();
-      const dated=episodes.filter(e=>/^\d{4}-\d{2}-\d{2}$/.test(e.airdate||''));
-      const aired=dated.filter(e=>e.airdate<today);
-      const next=dated.filter(e=>e.airdate>=today).sort((x,y)=>x.airdate.localeCompare(y.airdate))[0];
-      const value={aired:dated.length?aired.length:null,total:subject.total_episodes||subject.eps||null,next:next?.airdate||null,summary:subject.summary||''};
-      cacheWrite(key,{stamp:Date.now(),value});setDetails(p=>({...p,[a.id]:value}));
-    }catch(e){setDetails(p=>({...p,[a.id]:{error:e.message}}))}
-    finally{setDetailBusy(p=>({...p,[a.id]:false}))}
-  };
+    };
+    Promise.all([worker(),worker()]).catch(()=>{});
+    return ()=>{alive=false;controller.abort()};
+  },[rows,refresh]);
   const toItem=a=>({id:'bgm-'+a.id,name:nameOf(a),bangumiId:a.id,note:'',isCrossSeason:!!a.cross});
   const addWatch=async a=>{
     if(await onUpdate(prev=>({...prev,toWatch:prev.toWatch.some(i=>matches(i,a))?prev.toWatch:[toItem(a),...prev.toWatch]})))setMessage('已加入待看清單');
   };
-  const importSelected=async()=>{
-    const chosen=rows.filter(a=>selected.includes(a.id));
-    if(!chosen.length)return;
-    const folderName=year+' '+month+'月';
+  const folderName=year+' '+seasonNames[quarter].slice(0,1);
+  const folderMatches=f=>{
+    const n=f.name.replace(/[\s/年季季度番動畫动漫_-]/g,'');
+    return [year+seasonNames[quarter].slice(0,1),year+month+'月'].includes(n);
+  };
+  const importOne=async a=>{
     if(await onUpdate(prev=>{
-      const existing=prev.seasonal.find(f=>f.id===folder)||prev.seasonal.find(f=>!folder&&f.name===folderName);
-      const items=chosen.filter(a=>!existing?.items.some(i=>matches(i,a))).map(toItem);
-      return {...prev,seasonal:existing?prev.seasonal.map(f=>f.id===existing.id?{...f,items:[...f.items,...items]}:f):[{id:'bgm-season-'+seasonKey,name:folderName,items},...prev.seasonal]};
-    })){setSelected([]);setMessage('批次匯入完成')}
+      const existing=prev.seasonal.find(f=>f.name===folderName)||prev.seasonal.find(folderMatches);
+      if(existing?.items.some(i=>matches(i,a)))return prev;
+      const item=toItem(a);
+      return {...prev,seasonal:existing?prev.seasonal.map(f=>f.id===existing.id?{...f,items:[...f.items,item]}:f):[{id:'bgm-season-'+seasonKey,name:folderName,items:[item]},...prev.seasonal]};
+    }))setMessage('已匯入 '+folderName+'：'+nameOf(a));
   };
   return <section className="space-y-3 pb-10">
     <div className="bg-white rounded-lg border p-3 space-y-3">
       <div className="flex gap-2 items-center">
-        <select aria-label="年份" className="border rounded p-2" value={year} onChange={e=>setYear(Number(e.target.value))}>{Array.from({length:16},(_,i)=>now.getFullYear()-12+i).map(y=><option key={y}>{y}</option>)}</select>
-        <select aria-label="季度" className="border rounded p-2" value={quarter} onChange={e=>setQuarter(Number(e.target.value))}>{seasonNames.map((s,i)=><option key={s} value={i}>{s}</option>)}</select>
+        <select aria-label="年份及季度" className="border rounded p-2 flex-1 min-w-0" value={season} onChange={e=>{setRows([]);setDetails({});setSeason(e.target.value)}}>{Array.from({length:16},(_,i)=>now.getFullYear()+3-i).flatMap(y=>[3,2,1,0].map(q=><option key={y+'-'+q} value={y+'-'+q}>{y}/{seasonNames[q]}</option>))}</select>
         <button disabled={loading} onClick={()=>setRefresh(v=>v+1)} className="ml-auto bg-indigo-600 text-white rounded p-2 text-sm">重新整理</button>
       </div>
       <input className="w-full border rounded p-2" placeholder="搜尋作品" value={query} onChange={e=>setQuery(e.target.value)}/>
@@ -1281,14 +1295,12 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
       <p className="text-xs text-gray-500">來源：Bangumi；中文名稱依來源提供，可能為簡體或非台灣譯名。每週日曆僅涵蓋目前播出作品。集數依已公布日期推算，不代表平台實際上架。</p>
       <div className="text-xs text-gray-500">{loading?'更新中…':rows.length+' 部作品'} {stamp?'｜更新 '+new Date(stamp).toLocaleString('zh-TW'):''}</div>
       {error&&<p role="alert" className="text-red-500 text-sm">{error}</p>}
-      <select aria-label="匯入目標" className="border rounded w-full p-2" value={folder} onChange={e=>setFolder(e.target.value)}><option value="">自動選擇／建立本季資料夾</option>{(data.seasonal||[]).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select>
-      <button className="w-full bg-indigo-600 text-white rounded p-2 disabled:opacity-40" disabled={busy||!selected.length} onClick={importSelected}>批次匯入各季新番（{selected.length}）</button>
       {message&&<p role="status" className="text-sm">{message}</p>}
     </div>
     {visible.map(a=>{
       const watched=(data.history||[]).some(i=>matches(i,a));
       const added=(data.toWatch||[]).some(i=>matches(i,a));
-      const seasonal=(data.seasonal||[]).some(f=>f.items.some(i=>matches(i,a)));
+      const seasonal=(data.seasonal||[]).some(f=>folderMatches(f)&&f.items.some(i=>matches(i,a)));
       const d=details[a.id];
       const image=a.images?.large||a.images?.common||a.images?.medium;
       return <article key={a.id} className={'rounded-lg border p-3 space-y-2 '+(dark?'bg-gray-100':'bg-white')}>
@@ -1300,12 +1312,12 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
             <p className="text-sm">★ {score(a)?score(a).toFixed(1)+' / 10':'尚無評分'} · {popularity(a)} 人評分</p>
             <p className="text-xs">{a.date||a.air_date||'開播日期未公布'} {a.weekday?'｜星期'+weekdays[a.weekday%7]:''}</p>
             <p className="text-xs">{a.cross?'跨季連載　':''}{watched?'已觀看　':''}{added?'已加入待看　':''}{seasonal?'已加入季度':''}</p>
-            {d&&!d.error&&<p className="text-xs">已播出 {d.aired??'未知'} / {d.total??'未知'} 集（依日期）<br/>下一集：{d.next||'未公布'}</p>}
-            {d?.error&&<p className="text-xs text-red-500">{d.error}</p>}
-            <button className="text-sm underline" disabled={detailBusy[a.id]} onClick={()=>loadDetails(a)}>{detailBusy[a.id]?'查詢中…':'查詢集數與下一集日期'}</button>
+            <p className="text-sm font-medium">已播出 {d?d.aired??'未知':'查詢中'} / {d?d.total??'未公布':'查詢中'} 集</p>
+            <p className="text-xs text-gray-500">下一集：{d?d.next||'未公布':'查詢中…'}</p>
+            {d?.error&&<p className="text-xs text-red-500">集數查詢失敗，請重新整理</p>}
           </div>
         </div>
-        <div className="flex items-center gap-3"><label className="flex-1 text-sm"><input type="checkbox" checked={selected.includes(a.id)} onChange={e=>setSelected(p=>e.target.checked?[...p,a.id]:p.filter(x=>x!==a.id))}/> 選取匯入</label><button disabled={busy||added} className="bg-indigo-600 text-white rounded p-2 text-sm disabled:opacity-40" onClick={()=>addWatch(a)}>{added?'已加入':'＋待看清單'}</button></div>
+        <div className="flex items-center gap-2"><button disabled={busy||added} className="flex-1 bg-indigo-600 text-white rounded p-2 text-sm disabled:opacity-40" onClick={()=>addWatch(a)}>{added?'已加入待看':'＋待看清單'}</button><button disabled={busy||seasonal} className="flex-1 border border-indigo-500 rounded p-2 text-sm disabled:opacity-40" onClick={()=>importOne(a)}>{seasonal?'已匯入本季':'匯入各季新番'}</button></div>
       </article>;
     })}
     {!loading&&!visible.length&&<p className="text-center text-gray-500">目前沒有符合條件的作品</p>}
