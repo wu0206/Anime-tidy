@@ -19,9 +19,9 @@ export const db = getFirestore(app);
 
 // 2. 加入這段程式碼來啟用離線持久化
 enableIndexedDbPersistence(db).catch((err) => {
-  if (err.code == 'failed-precondition') {
+  if (err.code === 'failed-precondition') {
       console.log('多個分頁開啟中，持久化只能在一個分頁啟用');
-  } else if (err.code == 'unimplemented') {
+  } else if (err.code === 'unimplemented') {
       console.log('當前瀏覽器不支援此功能');
   }
 });
