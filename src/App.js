@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { auth, db } from './firebase'; 
 import { signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged } from 'firebase/auth';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
@@ -452,6 +452,8 @@ export default function App() {
   const [rateModal, setRateModal] = useState({ isOpen: false, item: null, source: null });
   const [resetConfirm, setResetConfirm] = useState(false);
 
+  const initialDataRef = useRef(data);
+
   // --- Auth & Data Sync ---
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (u) => {
@@ -486,7 +488,7 @@ export default function App() {
                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeData));
             }
           } else {
-            setDoc(docRef, data);
+            setDoc(docRef, initialDataRef.current).catch(console.error);
           }
           setLoading(false);
         }, (err) => {
@@ -551,10 +553,10 @@ export default function App() {
     }
   };
   
-  const logout = () => signOut(auth);
+
 
   // --- Data Actions ---
-  const handleGoogleSearch = (name) => window.open(`https://www.google.com/search?q=${encodeURIComponent(name)}`, '_blank');
+
   
   const requestDelete = (type, id, name, folderId) => setDeletingItem({ type, id, name, folderId });
   
