@@ -1166,7 +1166,6 @@ function RateForm({ item, onConfirm, onCancel }) {
 
 const BGM = 'https://api.bgm.tv';
 const seasonNames = ['冬季','春季','夏季','秋季'];
-const weekdays = ['日','一','二','三','四','五','六'];
 const taipeiDate = () => new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const dateKey = (y,m) => y+'-'+String(m).padStart(2,'0')+'-01';
 const cacheRead = key => {try{return JSON.parse(localStorage.getItem(key)||'null')}catch{return null}};
@@ -1182,8 +1181,6 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
   const [year,quarter]=season.split('-').map(Number);
   const [rows,setRows]=useState([]);
   const [details,setDetails]=useState({});
-  const [sort,setSort]=useState('popular');
-  const [day,setDay]=useState('all');
   const [query,setQuery]=useState('');
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
@@ -1197,10 +1194,10 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
   useEffect(()=>{
     let alive=true;
     const controller=new AbortController();
-    const key='anime_bgm_season_v1_'+seasonKey;
+    const key='anime_bgm_season_v3_'+seasonKey;
     const cached=cacheRead(key);
     setRows(cached?.rows||[]);setStamp(cached?.stamp||null);setDetails({});setMessage('');setError('');
-    if(cached && Date.now()-cached.stamp<21600000 && !refresh){setLoading(false);return ()=>controller.abort()}
+    if(cached && Date.now()-cached.stamp<86400000 && !refresh){setLoading(false);return ()=>controller.abort()}
     setLoading(true);
     (async()=>{
       const result=[];
@@ -1211,7 +1208,7 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
         if(page.data.length<50 || result.length>=page.total)break;
       }
       let calendar=[];
-      try{calendar=await bgmRequest('/calendar',{signal:controller.signal})}catch(e){if(alive)setError('每週播出日曆暫時無法取得：'+e.message)}
+      try{calendar=await bgmRequest('/calendar',{signal:controller.signal})}catch(e){if(alive)setError('跨季續播資訊暫時無法取得：'+e.message)}
       const map=new Map(result.map(a=>[a.id,{...a,cross:false}]));
       if(Array.isArray(calendar))calendar.forEach(group=>(group.items||[]).forEach(a=>{
         const date=a.air_date||a.date||'';
@@ -1226,47 +1223,19 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
   },[seasonKey,start,end,refresh]);
   const nameOf=a=>a.name_cn||a.name||'未命名';
   const matches=(i,a)=>i.bangumiId===a.id||[a.name,a.name_cn].filter(Boolean).some(n=>normalize(i.name)===normalize(n));
-  const score=a=>Number(a.rating?.score)||0;
-  const popularity=a=>Number(a.rating?.total)||0;
-  const visible=rows.filter(a=>(day==='all'||Number(day)===Number(a.weekday))&&(!query||[a.name,a.name_cn].some(n=>n&&n.toLowerCase().includes(query.toLowerCase())))).sort((a,b)=>sort==='score'?score(b)-score(a):sort==='date'?String(a.date||a.air_date||'9999').localeCompare(String(b.date||b.air_date||'9999')):popularity(b)-popularity(a));
-  // Fetch episode metadata progressively, with a small concurrency limit.
-  useEffect(()=>{
-    if(!rows.length)return;
-    let alive=true;
-    const controller=new AbortController();
-    const queue=[...rows];
-    const worker=async()=>{
-      while(alive&&queue.length){
-        const a=queue.shift();
-        const key='anime_bgm_ep_v2_'+a.id;
-        const cached=cacheRead(key);
-        if(cached && Date.now()-cached.stamp<3600000 && !refresh){
-          if(alive)setDetails(p=>({...p,[a.id]:cached.value}));
-          continue;
-        }
-        try{
-          const subject=await bgmRequest('/v0/subjects/'+a.id,{signal:controller.signal});
-          const episodes=[];
-          for(let offset=0;offset<1000;offset+=100){
-            const page=await bgmRequest('/v0/episodes?subject_id='+a.id+'&type=0&limit=100&offset='+offset,{signal:controller.signal});
-            if(!Array.isArray(page.data))throw new Error('集數格式異常');
-            episodes.push(...page.data);
-            if(page.data.length<100||episodes.length>=page.total)break;
-          }
-          const today=taipeiDate();
-          const dated=episodes.filter(e=>/^\d{4}-\d{2}-\d{2}$/.test(e.airdate||''));
-          const aired=dated.filter(e=>e.airdate<today);
-          const next=dated.filter(e=>e.airdate>=today).sort((x,y)=>x.airdate.localeCompare(y.airdate))[0];
-          const debut=subject.date||a.date||a.air_date;
-          const value={aired:debut&&debut>today?0:dated.length?aired.length:null,total:subject.eps||subject.total_episodes||null,next:next?.airdate||null};
-          if(alive){cacheWrite(key,{stamp:Date.now(),value});setDetails(p=>({...p,[a.id]:value}));}
-        }catch(e){if(alive)setDetails(p=>({...p,[a.id]:cached?.value||{error:e.message}}))}
-        if(alive)await new Promise(resolve=>setTimeout(resolve,350));
-      }
-    };
-    Promise.all([worker(),worker()]).catch(()=>{});
-    return ()=>{alive=false;controller.abort()};
-  },[rows,refresh]);
+  const visible=rows.filter(a=>!query||[a.name,a.name_cn].some(n=>n&&n.toLowerCase().includes(query.toLowerCase()))).sort((a,b)=>String(a.date||a.air_date||'9999').localeCompare(String(b.date||b.air_date||'9999')));
+  const loadTotal=async a=>{
+    const key='anime_bgm_total_v1_'+a.id;
+    const cached=cacheRead(key);
+    if(cached&&Date.now()-cached.stamp<86400000){setDetails(p=>({...p,[a.id]:cached.value}));return}
+    setDetails(p=>({...p,[a.id]:{loading:true}}));
+    try {
+      const subject=await bgmRequest('/v0/subjects/'+a.id);
+      const value={total:Number(subject.eps)>0?Number(subject.eps):null};
+      cacheWrite(key,{stamp:Date.now(),value});setDetails(p=>({...p,[a.id]:value}));
+    }catch(e){setDetails(p=>({...p,[a.id]:{error:e.message}}))}
+  };
+  const yourAnimesUrl='https://youranimes.tw/bangumi/'+year+String(month).padStart(2,'0');
   const toItem=a=>({id:'bgm-'+a.id,name:nameOf(a),bangumiId:a.id,note:'',isCrossSeason:!!a.cross});
   const addWatch=async a=>{
     if(await onUpdate(prev=>({...prev,toWatch:prev.toWatch.some(i=>matches(i,a))?prev.toWatch:[toItem(a),...prev.toWatch]})))setMessage('已加入待看清單');
@@ -1291,8 +1260,12 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
         <button disabled={loading} onClick={()=>setRefresh(v=>v+1)} className="ml-auto bg-indigo-600 text-white rounded p-2 text-sm">重新整理</button>
       </div>
       <input className="w-full border rounded p-2" placeholder="搜尋作品" value={query} onChange={e=>setQuery(e.target.value)}/>
-      <div className="flex gap-2"><select className="border rounded p-2 flex-1" value={sort} onChange={e=>setSort(e.target.value)}><option value="popular">評分人數排序</option><option value="score">平均評分排序</option><option value="date">開播日期排序</option></select><select className="border rounded p-2" value={day} onChange={e=>setDay(e.target.value)}><option value="all">全部星期</option>{[1,2,3,4,5,6,7].map(d=><option value={d} key={d}>星期{weekdays[d%7]}</option>)}</select></div>
-      <p className="text-xs text-gray-500">來源：Bangumi；中文名稱依來源提供，可能為簡體或非台灣譯名。每週日曆僅涵蓋目前播出作品。集數依已公布日期推算，不代表平台實際上架。</p>
+      <div className="rounded border p-3 space-y-2">
+        <p className="font-medium text-sm">繁體中文新番及台灣播放平台</p>
+        <a href={yourAnimesUrl} target="_blank" rel="noopener noreferrer" className="block bg-indigo-600 text-white rounded p-2 text-center text-sm">開啟 YourAnimes 本季新番表 ↗</a>
+        <a href="https://youranimes.tw/platforms-anime-search" target="_blank" rel="noopener noreferrer" className="block border rounded p-2 text-center text-sm">查詢台灣串流平台 ↗</a>
+        <p className="text-xs text-gray-500">YourAnimes 尚未確認公開 API；下方可匯入的清單暫由 Bangumi 提供，中文名稱可能為簡體或非台灣譯名。依首播日期排序；跨季續播僅涵蓋本季日曆提供的作品。</p>
+      </div>
       <div className="text-xs text-gray-500">{loading?'更新中…':rows.length+' 部作品'} {stamp?'｜更新 '+new Date(stamp).toLocaleString('zh-TW'):''}</div>
       {error&&<p role="alert" className="text-red-500 text-sm">{error}</p>}
       {message&&<p role="status" className="text-sm">{message}</p>}
@@ -1309,12 +1282,12 @@ function NewAnimeView({data,onUpdate,dark,busy}) {
           <div className="flex-1 min-w-0">
             <a className="font-bold break-words" href={'https://bgm.tv/subject/'+a.id} target="_blank" rel="noreferrer">{nameOf(a)}</a>
             {a.name_cn&&a.name!==a.name_cn&&<p className="text-xs text-gray-500 break-words">{a.name}</p>}
-            <p className="text-sm">★ {score(a)?score(a).toFixed(1)+' / 10':'尚無評分'} · {popularity(a)} 人評分</p>
-            <p className="text-xs">{a.date||a.air_date||'開播日期未公布'} {a.weekday?'｜星期'+weekdays[a.weekday%7]:''}</p>
+            <p className="text-sm">首播：{a.date||a.air_date||'未公布'}</p>
             <p className="text-xs">{a.cross?'跨季連載　':''}{watched?'已觀看　':''}{added?'已加入待看　':''}{seasonal?'已加入季度':''}</p>
-            <p className="text-sm font-medium">已播出 {d?d.aired??'未知':'查詢中'} / {d?d.total??'未公布':'查詢中'} 集</p>
-            <p className="text-xs text-gray-500">下一集：{d?d.next||'未公布':'查詢中…'}</p>
-            {d?.error&&<p className="text-xs text-red-500">集數查詢失敗，請重新整理</p>}
+            <p className="text-sm">總集數：{Number(a.eps)>0?a.eps+' 集':d?.total?d.total+' 集':d?.loading?'查詢中…':d&&!d.error?'未公布':'尚未取得'}</p>
+            {!(Number(a.eps)>0)&&(!d||d.error)&&<button className="text-xs underline" onClick={()=>loadTotal(a)}>查詢總集數</button>}
+            {d?.error&&<p className="text-xs text-red-500">總集數查詢失敗，可重試</p>}
+            <a href={yourAnimesUrl} target="_blank" rel="noopener noreferrer" className="block text-xs underline">在 YourAnimes 本季表查詢播放平台 ↗</a>
           </div>
         </div>
         <div className="flex items-center gap-2"><button disabled={busy||added} className="flex-1 bg-indigo-600 text-white rounded p-2 text-sm disabled:opacity-40" onClick={()=>addWatch(a)}>{added?'已加入待看':'＋待看清單'}</button><button disabled={busy||seasonal} className="flex-1 border border-indigo-500 rounded p-2 text-sm disabled:opacity-40" onClick={()=>importOne(a)}>{seasonal?'已匯入本季':'匯入各季新番'}</button></div>
