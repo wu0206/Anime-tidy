@@ -691,6 +691,10 @@ export default function App() {
         .anime-dark [class*="text-gray-"], .anime-dark [class*="text-indigo-"], .anime-dark [class*="text-blue-"] {color:#d1d5db;}
         .anime-dark [class*="border-gray-"], .anime-dark [class*="border-indigo-100"], .anime-dark .border {border-color:#475569;}
         .anime-dark input, .anime-dark textarea, .anime-dark select {background-color:#1f2937;color:#f3f4f6;}
+        .anime-dark .anime-watched {background-color:#173b32; border-color:#39745b; color:#e2f5eb;}
+        .anime-dark .anime-watched [class*="text-gray-"], .anime-dark .anime-watched a {color:#d1e7dc;}
+        .anime-dark .anime-watched .text-green-600 {color:#4ade80;}
+        .anime-dark .anime-watched [class*="text-red-"] {color:#fca5a5;}
         .anime-dark nav button[aria-current="page"] {background:#111827;color:#c7d2fe;}
         .anime-app main .sticky {top:calc(96px + env(safe-area-inset-top));}
       `}</style>
@@ -981,7 +985,7 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                             {!batch && !term && <AddSeasonalItemForm onAdd={(n, note, c)=>add(f.id,n,note,c)} />}
                             
                             <div className="space-y-2 mt-3">{sorted.map(i => (
-                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'bg-green-50/80 border-green-200':'bg-white hover:border-indigo-300'}`}>
+                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'anime-watched bg-green-50/80 border-green-200':'bg-white hover:border-indigo-300'}`}>
                                 <div>{batch ? <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div> : (isWatched(i.name)?<Icons.Check className="w-5 h-5 text-green-600"/>:<button onClick={()=>onRate(i)} className="w-5 h-5 border-2 rounded hover:border-green-500 transition-colors"></button>)}</div>
                                 <div className="flex-1 min-w-0">
                                     <div className="flex justify-between items-center">
