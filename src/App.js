@@ -414,6 +414,14 @@ const generateInitialData = () => {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('towatch');
+  const [dark, setDark] = useState(() => localStorage.getItem('anime_theme') === 'dark');
+  const [showTop, setShowTop] = useState(false);
+  useEffect(() => { localStorage.setItem('anime_theme', dark ? 'dark' : 'light'); }, [dark]);
+  useEffect(() => {
+    const onScroll = () => setShowTop(window.scrollY > 300);
+    window.addEventListener('scroll', onScroll, {passive:true}); onScroll();
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
   
   // --- 安全讀取資料 ---
   const [data, setDataState] = useState(() => {
@@ -614,12 +622,24 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen pb-24 bg-[#f9fafb] text-gray-800 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] overflow-x-hidden w-full">
-      <nav className="bg-indigo-600 text-white shadow-md sticky top-0 z-50 pt-[env(safe-area-inset-top)] -mt-[env(safe-area-inset-top)]">
+    <div className={`anime-app min-h-screen bg-[#f9fafb] text-gray-800 w-full ${dark ? 'anime-dark' : ''}`} style={{paddingBottom:'calc(6rem + env(safe-area-inset-bottom))'}}>
+      <style>{`
+        .anime-dark {color-scheme:dark; background:#111827; color:#e5e7eb;}
+        .anime-dark nav {background:#312e81;}
+        .anime-dark [class*="bg-white"], .anime-dark [class*="bg-gray-50"], .anime-dark [class*="bg-gray-100"], .anime-dark [class*="bg-indigo-50"], .anime-dark [class*="bg-blue-50"], .anime-dark [class*="bg-red-50"] {background-color:#1f2937;}
+        .anime-dark [class*="bg-yellow-"] {background-color:#493b16;}
+        .anime-dark [class*="text-gray-"], .anime-dark [class*="text-indigo-"], .anime-dark [class*="text-blue-"] {color:#d1d5db;}
+        .anime-dark [class*="border-gray-"], .anime-dark [class*="border-indigo-100"], .anime-dark .border {border-color:#475569;}
+        .anime-dark input, .anime-dark textarea, .anime-dark select {background-color:#1f2937;color:#f3f4f6;}
+        .anime-dark nav button[aria-current="page"] {background:#111827;color:#c7d2fe;}
+        .anime-app main .sticky {top:calc(96px + env(safe-area-inset-top));}
+      `}</style>
+      <nav className="bg-indigo-600 text-white shadow-md sticky top-0 z-50 pt-[env(safe-area-inset-top)]">
         <div className="max-w-4xl mx-auto px-4">
           <div className="flex justify-between items-center h-14">
             <h1 className="font-bold flex items-center gap-2"><Icons.PlayCircle className="w-5 h-5"/> 動漫追番</h1>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <button type="button" aria-label={dark?'切換淺色模式':'切換深色模式'} aria-pressed={dark} onClick={()=>setDark(v=>!v)} className="p-1 rounded bg-white/10">{dark?'☀️':'🌙'}</button>
               {user ? (
                  <>
                   {user.photoURL && <img src={user.photoURL} alt="User" className="w-7 h-7 rounded-full border border-white/30" />}
@@ -633,7 +653,7 @@ export default function App() {
           </div>
           <div className="flex space-x-1 pb-0 overflow-x-auto hide-scrollbar">
             {[{id:'towatch', label:'待看清單', icon:Icons.List}, {id:'seasonal', label:'各季新番', icon:Icons.Folder}, {id:'history', label:'觀看紀錄', icon:Icons.Clock}].map(tab => (
-              <button key={tab.id} onClick={()=>setActiveTab(tab.id)} className={`flex-1 flex items-center justify-center gap-1 py-2.5 rounded-t-lg text-sm font-medium transition-colors ${activeTab===tab.id ? 'bg-[#f9fafb] text-indigo-600' : 'text-indigo-100 hover:bg-white/10'}`}>
+              <button key={tab.id} aria-current={activeTab===tab.id ? "page" : undefined} onClick={()=>{setActiveTab(tab.id);window.scrollTo(0,0)}} className={`flex-1 flex items-center justify-center gap-1 py-2.5 rounded-t-lg text-sm font-medium transition-colors ${activeTab===tab.id ? 'bg-[#f9fafb] text-indigo-600' : 'text-indigo-100 hover:bg-white/10'}`}>
                 <tab.icon className="w-4 h-4"/> {tab.label}
               </button>
             ))}
@@ -653,12 +673,13 @@ export default function App() {
       </main>
 
       <div className="fixed bottom-2 left-0 right-0 text-center pointer-events-none pb-[env(safe-area-inset-bottom)]">
-        {/* Version 2.10 - 連結修復版 */}
-        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.0 ● {user ? '已連線' : '本地模式'}</span>
+        {/* Version 3.1 */}
+        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.1 ● {user ? '已連線' : '本地模式'}</span>
       </div>
 
+      {showTop && <button type="button" aria-label="回到頂端" onClick={()=>window.scrollTo({top:0,behavior:'smooth'})} className="fixed right-4 z-40 bg-indigo-600 text-white rounded-full shadow-lg w-12 h-12 text-2xl" style={{bottom:'calc(2rem + env(safe-area-inset-bottom))'}}>↑</button>}
       {editingItem && <Modal title="編輯" onClose={()=>setEditingItem(null)}>
-          <EditForm initialData={editingItem.item} onSave={saveEdit} onClose={()=>setEditingItem(null)} isFolder={editingItem.type === 'folder'} />
+          <EditForm initialData={editingItem.item} onSave={saveEdit} onClose={()=>setEditingItem(null)} isFolder={editingItem.type === 'folder'} isHistory={editingItem.type === 'history'} />
       </Modal>}
       
       {deletingItem && <Modal title="刪除確認" onClose={()=>setDeletingItem(null)}><div className="text-center p-4"><p className="mb-4">確定刪除「{deletingItem.name}」？</p><div className="flex gap-2"><button onClick={()=>setDeletingItem(null)} className="flex-1 py-2 bg-gray-100 rounded">取消</button><button onClick={confirmDelete} className="flex-1 py-2 bg-red-600 text-white rounded">刪除</button></div></div></Modal>}
@@ -939,6 +960,7 @@ function AddSeasonalItemForm({ onAdd }) {
 }
 
 function HistoryView({ list, onUpdate, onDelete, onEdit }) {
+  const [collapsed, setCollapsed] = useState({});
   const [term, setTerm] = useState('');
   const [batch, setBatch] = useState(false);
   const [sel, setSel] = useState(new Set());
@@ -979,11 +1001,11 @@ function HistoryView({ list, onUpdate, onDelete, onEdit }) {
         const items = groups[t.value]||[]; if(!items.length) return null;
         return (
           <div key={t.value}>
-            <h3 className="font-bold text-indigo-800 border-b-2 border-indigo-100 mb-4 pb-2 flex justify-between items-end mt-8">
+            <h3 className="font-bold text-indigo-800 border-b-2 border-indigo-100 mb-4 pb-2 mt-8"><button type="button" aria-expanded={batch || !!term || !collapsed[t.value]} onClick={()=>setCollapsed(p=>({...p,[t.value]:!p[t.value]}))} className="w-full flex justify-between items-end text-left">
               <span className="text-xl">{t.label}</span>
-              <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full">{items.length}</span>
-            </h3>
-            <div className="grid gap-2">{items.map(i => (
+              <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full">{items.length} {collapsed[t.value] && !batch && !term ? "▸" : "▾"}</span>
+            </button></h3>
+            <div className="grid gap-2" hidden={!!collapsed[t.value] && !batch && !term} style={{display:collapsed[t.value] && !batch && !term ? "none" : undefined}}>{items.map(i => (
               <div key={i.id} className="bg-white p-3 rounded-lg border-l-4 border-indigo-500 shadow-sm flex gap-3 hover:shadow-md transition-shadow">
                 {batch && <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center self-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div>}
                 
@@ -1029,7 +1051,7 @@ function Modal({ title, children, onClose }) {
 }
 
 // 修改: EditForm 新增 isFolder prop
-function EditForm({ initialData, onSave, onClose, isFolder }) {
+function EditForm({ initialData, onSave, onClose, isFolder, isHistory }) {
   const [d, setD] = useState(initialData);
   return <form onSubmit={e=>{e.preventDefault();onSave(d)}} className="space-y-4">
       <div>
@@ -1037,6 +1059,7 @@ function EditForm({ initialData, onSave, onClose, isFolder }) {
           <input className="w-full border rounded p-2 focus:ring-2 focus:ring-indigo-100 outline-none" value={d.name} onChange={e=>setD({...d,name:e.target.value})} />
       </div>
       
+      {isHistory && <label className="block text-sm text-gray-600">評價等級<select className="w-full border rounded p-2 mt-1" value={d.rating ?? 0} onChange={e=>setD({...d,rating:Number(e.target.value)})}>{RATING_TIERS.map(t=><option key={t.value} value={t.value}>{t.label}</option>)}</select></label>}
       {!isFolder && (
         <>
           <div>
