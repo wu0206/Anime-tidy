@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { auth, db } from './firebase'; 
 import { signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged } from 'firebase/auth';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { doc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { 
   Plus, Check, Trash2, FolderPlus, PlayCircle, Save, Edit3, X, List, Folder, Clock, Trophy, ExternalLink, Dice5, Pencil, AlertTriangle, Search, ListChecks, LogOut, FilePlus 
 } from 'lucide-react';
@@ -412,8 +412,37 @@ const generateInitialData = () => {
   return {toWatch, seasonal, history, highlightId: null, lastUpdated: Date.now()};
 };
 
+// Accept native JSON and the Firestore REST document backup.
+function decodeBackupValue(v) {
+  if ('nullValue' in v) return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return v.doubleValue;
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(decodeBackupValue);
+  if ('mapValue' in v) return Object.fromEntries(Object.entries(v.mapValue.fields || {}).map(([k,x])=>[k,decodeBackupValue(x)]));
+  throw new Error('不支援的備份欄位格式');
+}
+function validateBackup(raw) {
+  const d = raw.fields ? Object.fromEntries(Object.entries(raw.fields).map(([k,v])=>[k,decodeBackupValue(v)])) : raw.data || raw;
+  const item = i => i && typeof i.id === 'string' && typeof i.name === 'string' && (i.note == null || typeof i.note === 'string');
+  if (!Array.isArray(d.toWatch) || !d.toWatch.every(item) || !Array.isArray(d.history) || !d.history.every(i=>item(i)&&RATING_TIERS.some(t=>t.value===i.rating)) || !Array.isArray(d.seasonal) || !d.seasonal.every(f=>item(f)&&Array.isArray(f.items)&&f.items.every(item))) throw new Error('備份資料格式不正確');
+  return {toWatch:d.toWatch, history:d.history, seasonal:d.seasonal, highlightId:d.highlightId || null, lastUpdated:Number(d.lastUpdated)||0};
+}
+const sameData = (a,b) => {
+  const canonical = x => Array.isArray(x) ? x.map(canonical) : x && typeof x==='object' ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])])) : x;
+  return JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
+};
 export default function App() {
   const [activeTab, setActiveTab] = useState('towatch');
+  const [dark, setDark] = useState(() => localStorage.getItem('anime_theme') === 'dark');
+  const [showTop, setShowTop] = useState(false);
+  useEffect(() => { localStorage.setItem('anime_theme', dark ? 'dark' : 'light'); }, [dark]);
+  useEffect(() => {
+    const onScroll = () => setShowTop(window.scrollY > 300);
+    window.addEventListener('scroll', onScroll, {passive:true}); onScroll();
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
   
   // --- 安全讀取資料 ---
   const [data, setDataState] = useState(() => {
@@ -444,85 +473,125 @@ export default function App() {
   const [rateModal, setRateModal] = useState({ isOpen: false, item: null, source: null });
   const [resetConfirm, setResetConfirm] = useState(false);
 
-  // --- Auth & Data Sync ---
+  const [settings, setSettings] = useState(false);
+  const [sync, setSync] = useState('本地模式');
+  const [lastSync, setLastSync] = useState(null);
+  const [syncError, setSyncError] = useState('');
+  const [restore, setRestore] = useState(null);
+  const [resetText, setResetText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const baseline = useRef(null);
+  const ready = useRef(false);
+  const saving = useRef(false);
+  const current = useRef(data);
+  const account = useRef(null);
+  const [conflict, setConflict] = useState(null);
+
+  // Cloud is authoritative. Never automatically upload guest or legacy local data.
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (u) => {
+    let unsubscribeData = () => {};
+    const unsubscribeAuth = onAuthStateChanged(auth, u => {
+      unsubscribeData();
+      account.current = u?.uid || null;
+      ready.current = false;
+      baseline.current = null;
       setUser(u);
-      if (u) {
-        const docRef = doc(db, "users", u.uid, COLLECTION_NAME, "main");
-        const unsubData = onSnapshot(docRef, (docSnap) => {
-          if (docSnap.exists()) {
-            const cloudData = docSnap.data();
-            const safeData = {
-                toWatch: cloudData.toWatch || [],
-                seasonal: cloudData.seasonal || [],
-                history: cloudData.history || [],
-                highlightId: cloudData.highlightId || null,
-                lastUpdated: cloudData.lastUpdated || 0
-            };
-
-            let localTime = 0;
-            try {
-                const localRaw = localStorage.getItem(LOCAL_STORAGE_KEY);
-                if (localRaw) {
-                    localTime = JSON.parse(localRaw).lastUpdated || 0;
-                }
-            } catch(e) {}
-
-            if (localTime > safeData.lastUpdated + 2000) {
-               console.log("本地資料較新，強制補上傳...");
-               const currentLocalData = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY));
-               setDoc(docRef, currentLocalData).catch(console.error);
-            } else {
-               setDataState(safeData);
-               localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeData));
-            }
-          } else {
-            setDoc(docRef, data);
+      setLoading(false);
+      setLastSync(null);
+      setSyncError('');
+      setConflict(null);
+      setRestore(null);
+      setEditingItem(null);
+      setDeletingItem(null);
+      setRateModal({isOpen:false,item:null});
+      setResetConfirm(false);
+      if (!u) {
+        let guest;
+        try { guest = validateBackup(JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || 'null') || generateInitialData()); }
+        catch { guest = generateInitialData(); }
+        current.current = guest; setDataState(guest); setSync('本地模式');
+        return;
+      }
+      const uid = u.uid;
+      setSync('讀取雲端中');
+      setLoading(true);
+      unsubscribeData = onSnapshot(doc(db,'users',uid,COLLECTION_NAME,'main'), {includeMetadataChanges:true}, snap => {
+        if (account.current !== uid || snap.metadata.hasPendingWrites) return;
+        if (snap.metadata.fromCache) {
+          if (!ready.current) setSync('等待雲端確認');
+          return;
+        }
+        try {
+          if (!snap.exists()) {
+            ready.current = false; setSync('雲端尚無資料'); setLoading(false);
+            setSyncError('此帳號沒有雲端紀錄。為避免誤寫，不會自動建立；請確認登入帳號。');
+            return;
           }
+          const raw = snap.data();
+          const cloud = validateBackup(raw);
+          baseline.current = raw;
+          ready.current = true;
+          current.current = cloud; setDataState(cloud);
+          setLastSync(Date.now()); setSync('已同步'); setSyncError('');
           setLoading(false);
-        }, (err) => {
-          console.error("Sync Error:", err);
-          setLoading(false);
-        });
-        return () => unsubData();
-      } else {
-        setLoading(false);
-      }
+        } catch(e) {
+          ready.current = false; setLoading(false); setSync('同步失敗'); setSyncError(e.message);
+        }
+      }, e => { ready.current=false; setLoading(false); setSync('同步失敗'); setSyncError(e.message); });
     });
+    getRedirectResult(auth).catch(e=>setAuthError(e.code || e.message));
+    return () => { unsubscribeData(); unsubscribeAuth(); };
+  }, []);
 
-    getRedirectResult(auth).catch(e => setAuthError(e.message));
-    return () => unsubAuth();
-  }, []); 
-
-  // --- Update Data Helper ---
-  const updateData = (newDataOrUpdater) => {
-    setDataState((prevData) => {
-      let newData;
-      if (typeof newDataOrUpdater === 'function') {
-        newData = newDataOrUpdater(prevData);
-      } else {
-        newData = newDataOrUpdater;
+  const updateData = async (updater) => {
+    if (saving.current) { window.alert('正在儲存，請稍後再操作'); return false; }
+    if (user && (!ready.current || !baseline.current || account.current !== user.uid)) {
+      window.alert('尚未確認雲端資料，禁止寫入以保護紀錄'); return false;
+    }
+    let next;
+    try {
+      const copy = JSON.parse(JSON.stringify(current.current));
+      next = validateBackup(typeof updater === 'function' ? updater(copy) : updater);
+      next.lastUpdated = Date.now();
+    } catch(e) { window.alert(e.message); return false; }
+    if (!user) {
+      current.current=next; setDataState(next);
+      try { localStorage.setItem(LOCAL_STORAGE_KEY,JSON.stringify(next)); }
+      catch(e) { setSyncError('本地儲存失敗：'+e.message); }
+      return true;
+    }
+    const uid=user.uid, expected=baseline.current;
+    saving.current=true; setBusy(true); setSync('儲存中');
+    try {
+      await runTransaction(db, async tx => {
+        const ref=doc(db,'users',uid,COLLECTION_NAME,'main');
+        const snap=await tx.get(ref);
+        if (account.current!==uid || !snap.exists() || !sameData(snap.data(),expected)) throw new Error('SYNC_CONFLICT');
+        tx.set(ref,{...expected,...next});
+      });
+      if (account.current===uid) {
+        setLastSync(Date.now()); setSync('已同步'); setSyncError('');
       }
-
-      if (!newData || !Array.isArray(newData.seasonal)) {
-          console.error("更新失敗：資料異常", newData);
-          return prevData;
+      return true;
+    } catch(e) {
+      if(account.current===uid) {
+        setConflict(next); setSync('未儲存'); setSyncError(e.message==='SYNC_CONFLICT'?'雲端資料已變更，已阻止覆蓋。可下載未儲存版本，再重新操作。':'儲存失敗：'+e.message);
       }
+      return false;
+    } finally { saving.current=false; setBusy(false); }
+  };
 
-      const dataWithTimestamp = { ...newData, lastUpdated: Date.now() };
-      
-      try {
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(dataWithTimestamp));
-          if (user) {
-            setDoc(doc(db, "users", user.uid, COLLECTION_NAME, "main"), dataWithTimestamp).catch(console.error);
-          }
-      } catch (err) {
-          console.error("儲存失敗", err);
-      }
-
-      return dataWithTimestamp;
-    });
+  const downloadBackup = (value=current.current) => {
+    const blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a'); a.href=url; a.download='anime_backup_'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),60000);
+  };
+  const readBackup = async e => {
+    const file=e.target.files?.[0]; e.target.value='';
+    if (!file) return;
+    try { setRestore(validateBackup(JSON.parse(await file.text()))); }
+    catch(err) { window.alert('無法讀取備份：'+err.message); }
   };
 
   // --- Auth Actions ---
@@ -535,18 +604,18 @@ export default function App() {
       setIsProcessing(false);
     } catch (error) {
       if (error.code === 'auth/popup-blocked' || error.code === 'auth/cancelled-popup-request') {
-        try { await signInWithRedirect(auth, provider); } catch(e) { setAuthError(e.message); setIsProcessing(false); }
+        try { await signInWithRedirect(auth, provider); } catch(e) { setAuthError(e.code || e.message); setIsProcessing(false); }
       } else {
-        setAuthError(error.message);
+        setAuthError(error.code || error.message);
         setIsProcessing(false);
       }
     }
   };
   
-  const logout = () => signOut(auth);
+
 
   // --- Data Actions ---
-  const handleGoogleSearch = (name) => window.open(`https://www.google.com/search?q=${encodeURIComponent(name)}`, '_blank');
+
   
   const requestDelete = (type, id, name, folderId) => setDeletingItem({ type, id, name, folderId });
   
@@ -602,9 +671,8 @@ export default function App() {
     setRateModal({ isOpen: false, item: null });
   };
 
-  const performReset = () => {
-    updateData(generateInitialData());
-    setResetConfirm(false);
+  const performReset = async () => {
+    if(resetText==='重置' && await updateData(generateInitialData())) {setResetConfirm(false);setResetText('');}
   };
 
   // --- Render ---
@@ -614,26 +682,42 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen pb-24 bg-[#f9fafb] text-gray-800 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] overflow-x-hidden w-full">
-      <nav className="bg-indigo-600 text-white shadow-md sticky top-0 z-50 pt-[env(safe-area-inset-top)] -mt-[env(safe-area-inset-top)]">
+    <div className={`anime-app min-h-screen bg-[#f9fafb] text-gray-800 w-full ${dark ? 'anime-dark' : ''}`} style={{paddingBottom:'calc(6rem + env(safe-area-inset-bottom))'}}>
+      <style>{`
+        .anime-dark {color-scheme:dark; background:#111827; color:#e5e7eb;}
+        .anime-dark nav {background:#312e81;}
+        .anime-dark [class*="bg-white"], .anime-dark [class*="bg-gray-50"], .anime-dark [class*="bg-gray-100"], .anime-dark [class*="bg-indigo-50"], .anime-dark [class*="bg-blue-50"], .anime-dark [class*="bg-red-50"] {background-color:#1f2937;}
+        .anime-dark [class*="bg-yellow-"] {background-color:#493b16;}
+        .anime-dark [class*="text-gray-"], .anime-dark [class*="text-indigo-"], .anime-dark [class*="text-blue-"] {color:#d1d5db;}
+        .anime-dark [class*="border-gray-"], .anime-dark [class*="border-indigo-100"], .anime-dark .border {border-color:#475569;}
+        .anime-dark input, .anime-dark textarea, .anime-dark select {background-color:#1f2937;color:#f3f4f6;}
+        .anime-dark .anime-watched {background-color:#173b32; border-color:#39745b; color:#e2f5eb;}
+        .anime-dark .anime-watched [class*="text-gray-"], .anime-dark .anime-watched a {color:#d1e7dc;}
+        .anime-dark .anime-watched .text-green-600 {color:#4ade80;}
+        .anime-dark .anime-watched [class*="text-red-"] {color:#fca5a5;}
+        .anime-dark nav button[aria-current="page"] {background:#111827;color:#c7d2fe;}
+        .anime-app main .sticky {top:calc(96px + env(safe-area-inset-top));}
+      `}</style>
+      <nav className="bg-indigo-600 text-white shadow-md sticky top-0 z-50 pt-[env(safe-area-inset-top)]">
         <div className="max-w-4xl mx-auto px-4">
           <div className="flex justify-between items-center h-14">
             <h1 className="font-bold flex items-center gap-2"><Icons.PlayCircle className="w-5 h-5"/> 動漫追番</h1>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <button type="button" aria-label={dark?'切換淺色模式':'切換深色模式'} aria-pressed={dark} onClick={()=>setDark(v=>!v)} className="p-1 rounded bg-white/10">{dark?'☀️':'🌙'}</button>
               {user ? (
                  <>
                   {user.photoURL && <img src={user.photoURL} alt="User" className="w-7 h-7 rounded-full border border-white/30" />}
                   <button onClick={()=>signOut(auth)} className="text-xs bg-white/10 hover:bg-white/20 px-2 py-1 rounded">登出</button>
                  </>
               ) : (
-                <button onClick={login} className="text-xs bg-white text-indigo-600 font-bold px-3 py-1 rounded">登入同步</button>
+                <button onClick={login} disabled={isProcessing} className="text-xs bg-white text-indigo-600 font-bold px-3 py-1 rounded">{isProcessing?'登入中…':'登入同步'}</button>
               )}
-              <button onClick={()=>setResetConfirm(true)} className="text-xs bg-indigo-800 hover:bg-indigo-900 px-2 py-1 rounded">重置資料</button>
+              <button onClick={()=>setSettings(true)} aria-label="設定" className="text-lg bg-indigo-800 px-2 py-1 rounded">⚙</button>
             </div>
           </div>
           <div className="flex space-x-1 pb-0 overflow-x-auto hide-scrollbar">
             {[{id:'towatch', label:'待看清單', icon:Icons.List}, {id:'seasonal', label:'各季新番', icon:Icons.Folder}, {id:'history', label:'觀看紀錄', icon:Icons.Clock}].map(tab => (
-              <button key={tab.id} onClick={()=>setActiveTab(tab.id)} className={`flex-1 flex items-center justify-center gap-1 py-2.5 rounded-t-lg text-sm font-medium transition-colors ${activeTab===tab.id ? 'bg-[#f9fafb] text-indigo-600' : 'text-indigo-100 hover:bg-white/10'}`}>
+              <button key={tab.id} aria-current={activeTab===tab.id ? "page" : undefined} onClick={()=>{setActiveTab(tab.id);window.scrollTo(0,0)}} className={`flex-1 flex items-center justify-center gap-1 py-2.5 rounded-t-lg text-sm font-medium transition-colors ${activeTab===tab.id ? 'bg-[#f9fafb] text-indigo-600' : 'text-indigo-100 hover:bg-white/10'}`}>
                 <tab.icon className="w-4 h-4"/> {tab.label}
               </button>
             ))}
@@ -642,6 +726,9 @@ export default function App() {
       </nav>
 
       <main className="max-w-4xl mx-auto p-3">
+        {authError && <div role="alert" className="bg-red-50 text-red-600 p-3 rounded mb-2 break-words">登入失敗：{authError}{authError.includes('unauthorized-domain')?'（請在 Firebase Authentication 授權此網站網域）':''}<button onClick={()=>setAuthError(null)} className="ml-2 underline">關閉</button></div>}
+        {syncError && <div role="alert" className="bg-red-50 text-red-600 p-3 rounded mb-2 break-words">{syncError}</div>}
+        {conflict && <div className="p-3 bg-yellow-100 rounded mb-2">有未儲存的修改。<button className="underline ml-2" onClick={()=>downloadBackup(conflict)}>下載未儲存版本</button><button className="underline ml-2" onClick={()=>setConflict(null)}>關閉</button></div>}
         {activeTab === 'towatch' && <ToWatchView list={data?.toWatch || []} highlightId={data?.highlightId} onUpdate={updateData} onDelete={(id, name)=>requestDelete('towatch', id, name)} onEdit={(item)=>setEditingItem({type:'towatch', listId:item.id, item})} onRate={(item)=>setRateModal({isOpen:true, item, source:'towatch'})} />}
         
         {activeTab === 'seasonal' && <SeasonalView data={data?.seasonal || []} history={data?.history || []} onUpdate={updateData} onImport={(items)=>updateData(prev=>({...prev, toWatch:[...prev.toWatch, ...items]}))} 
@@ -653,17 +740,33 @@ export default function App() {
       </main>
 
       <div className="fixed bottom-2 left-0 right-0 text-center pointer-events-none pb-[env(safe-area-inset-bottom)]">
-        {/* Version 2.10 - 連結修復版 */}
-        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.0 ● {user ? '已連線' : '本地模式'}</span>
+        {/* Version 3.1 */}
+        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.1 ● {sync}</span>
       </div>
 
+      {showTop && <button type="button" aria-label="回到頂端" onClick={()=>window.scrollTo({top:0,behavior:'smooth'})} className="fixed right-4 z-40 bg-indigo-600 text-white rounded-full shadow-lg w-12 h-12 text-2xl" style={{bottom:'calc(2rem + env(safe-area-inset-bottom))'}}>↑</button>}
+      {settings && !restore && !resetConfirm && <Modal title="設定" onClose={()=>setSettings(false)}>
+        <div className="space-y-3">
+          <div className="text-sm">狀態：{sync}<br/>最後確認同步：{lastSync ? new Date(lastSync).toLocaleString('zh-TW') : '尚未確認'}</div>
+          <button className="w-full border rounded p-3" onClick={()=>setDark(v=>!v)}>{dark?'切換淺色模式':'切換深色模式'}</button>
+          <button className="w-full bg-indigo-600 text-white rounded p-3" disabled={busy || (user && !ready.current)} onClick={()=>downloadBackup()}>匯出 JSON 備份</button>
+          <label className="block border rounded p-3 text-center">匯入 JSON 備份<input type="file" accept=".json,application/json" className="block w-full mt-2 text-sm" disabled={busy || (user && !ready.current)} onChange={readBackup}/></label>
+          <p className="text-xs text-gray-500">還原會取代整份清單，請先下載目前備份。預覽版登入後使用同一雲端資料，請勿用正式帳號測試寫入。</p>
+          <button className="w-full border text-red-600 rounded p-3" disabled={busy || (user && !ready.current)} onClick={()=>{setResetText('');setResetConfirm(true)}}>重置資料</button>
+        </div>
+      </Modal>}
+      {restore && <Modal title="確認還原備份" onClose={()=>setRestore(null)}>
+        <div className="space-y-3"><p>將取代目前全部資料：待看 {restore.toWatch.length} 部、季度 {restore.seasonal.length} 個、觀看紀錄 {restore.history.length} 部。</p>
+        <button className="w-full border rounded p-2" onClick={()=>downloadBackup()}>先下載目前資料</button>
+        <button className="w-full bg-red-600 text-white rounded p-2" disabled={busy} onClick={async()=>{if(window.confirm('確定取代全部紀錄？') && await updateData(restore)) setRestore(null)}}>確認還原</button></div>
+      </Modal>}
       {editingItem && <Modal title="編輯" onClose={()=>setEditingItem(null)}>
-          <EditForm initialData={editingItem.item} onSave={saveEdit} onClose={()=>setEditingItem(null)} isFolder={editingItem.type === 'folder'} />
+          <EditForm initialData={editingItem.item} onSave={saveEdit} onClose={()=>setEditingItem(null)} isFolder={editingItem.type === 'folder'} isHistory={editingItem.type === 'history'} />
       </Modal>}
       
       {deletingItem && <Modal title="刪除確認" onClose={()=>setDeletingItem(null)}><div className="text-center p-4"><p className="mb-4">確定刪除「{deletingItem.name}」？</p><div className="flex gap-2"><button onClick={()=>setDeletingItem(null)} className="flex-1 py-2 bg-gray-100 rounded">取消</button><button onClick={confirmDelete} className="flex-1 py-2 bg-red-600 text-white rounded">刪除</button></div></div></Modal>}
       {rateModal.isOpen && <Modal title={`完食評分：${rateModal.item.name}`} onClose={()=>setRateModal({isOpen:false})}><RateForm item={rateModal.item} onConfirm={confirmRate} onCancel={()=>setRateModal({isOpen:false})} /></Modal>}
-      {resetConfirm && <Modal title="重置確認" onClose={()=>setResetConfirm(false)}><div className="text-center p-4"><p className="mb-4 text-red-600 font-bold">警告：這會刪除目前紀錄，並還原成您剛剛提供的完整清單。</p><div className="flex gap-2"><button onClick={()=>setResetConfirm(false)} className="flex-1 py-2 bg-gray-100 rounded">取消</button><button onClick={performReset} className="flex-1 py-2 bg-red-600 text-white rounded">確認還原</button></div></div></Modal>}
+      {resetConfirm && <Modal title="重置確認" onClose={()=>setResetConfirm(false)}><div className="text-center p-4"><p className="mb-4 text-red-600 font-bold">警告：這會刪除目前紀錄，並還原成您剛剛提供的完整清單。</p><input className="border rounded p-2 w-full mb-3" placeholder="輸入重置以確認" value={resetText} onChange={e=>setResetText(e.target.value)}/><div className="flex gap-2"><button onClick={()=>setResetConfirm(false)} className="flex-1 py-2 bg-gray-100 rounded">取消</button><button disabled={resetText!=='重置' || busy} onClick={performReset} className="flex-1 py-2 bg-red-600 text-white rounded disabled:opacity-40">確認還原</button></div></div></Modal>}
     </div>
   );
 }
@@ -882,7 +985,7 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                             {!batch && !term && <AddSeasonalItemForm onAdd={(n, note, c)=>add(f.id,n,note,c)} />}
                             
                             <div className="space-y-2 mt-3">{sorted.map(i => (
-                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'bg-green-50/80 border-green-200':'bg-white hover:border-indigo-300'}`}>
+                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'anime-watched bg-green-50/80 border-green-200':'bg-white hover:border-indigo-300'}`}>
                                 <div>{batch ? <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div> : (isWatched(i.name)?<Icons.Check className="w-5 h-5 text-green-600"/>:<button onClick={()=>onRate(i)} className="w-5 h-5 border-2 rounded hover:border-green-500 transition-colors"></button>)}</div>
                                 <div className="flex-1 min-w-0">
                                     <div className="flex justify-between items-center">
@@ -939,6 +1042,7 @@ function AddSeasonalItemForm({ onAdd }) {
 }
 
 function HistoryView({ list, onUpdate, onDelete, onEdit }) {
+  const [collapsed, setCollapsed] = useState({});
   const [term, setTerm] = useState('');
   const [batch, setBatch] = useState(false);
   const [sel, setSel] = useState(new Set());
@@ -979,11 +1083,11 @@ function HistoryView({ list, onUpdate, onDelete, onEdit }) {
         const items = groups[t.value]||[]; if(!items.length) return null;
         return (
           <div key={t.value}>
-            <h3 className="font-bold text-indigo-800 border-b-2 border-indigo-100 mb-4 pb-2 flex justify-between items-end mt-8">
+            <h3 className="font-bold text-indigo-800 border-b-2 border-indigo-100 mb-4 pb-2 mt-8"><button type="button" aria-expanded={batch || !!term || !collapsed[t.value]} onClick={()=>setCollapsed(p=>({...p,[t.value]:!p[t.value]}))} className="w-full flex justify-between items-end text-left">
               <span className="text-xl">{t.label}</span>
-              <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full">{items.length}</span>
-            </h3>
-            <div className="grid gap-2">{items.map(i => (
+              <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full">{items.length} {collapsed[t.value] && !batch && !term ? "▸" : "▾"}</span>
+            </button></h3>
+            <div className="grid gap-2" hidden={!!collapsed[t.value] && !batch && !term} style={{display:collapsed[t.value] && !batch && !term ? "none" : undefined}}>{items.map(i => (
               <div key={i.id} className="bg-white p-3 rounded-lg border-l-4 border-indigo-500 shadow-sm flex gap-3 hover:shadow-md transition-shadow">
                 {batch && <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center self-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div>}
                 
@@ -1025,11 +1129,11 @@ function HistoryView({ list, onUpdate, onDelete, onEdit }) {
 }
 
 function Modal({ title, children, onClose }) {
-  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[100] p-4 backdrop-blur-sm"><div className="bg-white rounded-xl shadow-2xl w-full max-w-md p-6"><div className="flex justify-between mb-4 border-b pb-2"><h3 className="text-xl font-bold text-gray-800">{title}</h3><button onClick={onClose} className="text-gray-400 hover:text-gray-600"><Icons.X /></button></div>{children}</div></div>;
+  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[100] p-4 backdrop-blur-sm"><div className="bg-white rounded-xl shadow-2xl w-full max-w-md p-6 max-h-[85vh] overflow-y-auto"><div className="flex justify-between mb-4 border-b pb-2"><h3 className="text-xl font-bold text-gray-800">{title}</h3><button onClick={onClose} className="text-gray-400 hover:text-gray-600"><Icons.X /></button></div>{children}</div></div>;
 }
 
 // 修改: EditForm 新增 isFolder prop
-function EditForm({ initialData, onSave, onClose, isFolder }) {
+function EditForm({ initialData, onSave, onClose, isFolder, isHistory }) {
   const [d, setD] = useState(initialData);
   return <form onSubmit={e=>{e.preventDefault();onSave(d)}} className="space-y-4">
       <div>
@@ -1037,6 +1141,7 @@ function EditForm({ initialData, onSave, onClose, isFolder }) {
           <input className="w-full border rounded p-2 focus:ring-2 focus:ring-indigo-100 outline-none" value={d.name} onChange={e=>setD({...d,name:e.target.value})} />
       </div>
       
+      {isHistory && <label className="block text-sm text-gray-600">評價等級<select className="w-full border rounded p-2 mt-1" value={d.rating ?? 0} onChange={e=>setD({...d,rating:Number(e.target.value)})}>{RATING_TIERS.map(t=><option key={t.value} value={t.value}>{t.label}</option>)}</select></label>}
       {!isFolder && (
         <>
           <div>
