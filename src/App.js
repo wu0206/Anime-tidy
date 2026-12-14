@@ -656,19 +656,42 @@ export default function App() {
     setEditingItem(null);
   };
 
-  const confirmRate = (rating, note) => {
-    const { item, source } = rateModal;
+  const confirmRate = async (rating, note) => {
+    const { item } = rateModal;
     const normName = normalize(item.name);
     
-    updateData(prev => {
+    const ok = await updateData(prev => {
         const newData = { ...prev };
-        newData.history = [{...item, id:`h-${Date.now()}`, rating, note, date:new Date().toISOString().split('T')[0]}, ...newData.history];
-        if (source === 'towatch') newData.toWatch = newData.toWatch.filter(i => i.id !== item.id);
-        else if (source === 'seasonal') newData.toWatch = newData.toWatch.filter(i => normalize(i.name) !== normName);
+        const existing = prev.history.find(h => normalize(h.name) === normName);
+        const record = existing ? {...existing, rating, note} : {id:`h-${Date.now()}`, name:item.name, rating, note, date:new Date().toISOString().split('T')[0], isCrossSeason:!!item.isCrossSeason};
+        newData.history = existing ? prev.history.map(h => h.id===existing.id ? record : h) : [record,...prev.history];
+        newData.toWatch = prev.toWatch.filter(i => normalize(i.name) !== normName);
+        newData.seasonal = prev.seasonal.map(f => ({...f,items:f.items.map(i => normalize(i.name)===normName && i.following ? {...i,following:false} : i)}));
         return newData;
     });
-    
-    setRateModal({ isOpen: false, item: null });
+    if(ok) setRateModal({ isOpen: false, item: null });
+  };
+
+  const importSeasonFolder = async fid => {
+    let summary = '';
+    const ok = await updateData(prev => {
+      const folder = prev.seasonal.find(f => f.id===fid);
+      if(!folder) throw new Error('找不到季度資料夾');
+      const watched = new Set(prev.history.map(i=>normalize(i.name)));
+      const added = new Set(prev.toWatch.map(i=>normalize(i.name)));
+      const items = [];
+      let done=0, following=0, duplicate=0;
+      folder.items.forEach(i=>{
+        const key=normalize(i.name);
+        if(watched.has(key)) done++;
+        else if(i.following===true) following++;
+        else if(added.has(key)) duplicate++;
+        else {added.add(key);items.push({...i});}
+      });
+      summary=`成功匯入 ${items.length} 部，略過已看完 ${done} 部、追番中 ${following} 部、已存在或重複 ${duplicate} 部。`;
+      return {...prev,toWatch:[...prev.toWatch,...items]};
+    });
+    if(ok) window.alert(summary);
   };
 
   const performReset = async () => {
@@ -691,6 +714,12 @@ export default function App() {
         .anime-dark [class*="text-gray-"], .anime-dark [class*="text-indigo-"], .anime-dark [class*="text-blue-"] {color:#d1d5db;}
         .anime-dark [class*="border-gray-"], .anime-dark [class*="border-indigo-100"], .anime-dark .border {border-color:#475569;}
         .anime-dark input, .anime-dark textarea, .anime-dark select {background-color:#1f2937;color:#f3f4f6;}
+        .season-following {color:#1d4ed8;}
+        .season-done {color:#15803d;}
+        .season-follow-card {border-color:#93c5fd;}
+        .anime-dark .season-following {color:#93c5fd;}
+        .anime-dark .season-done {color:#86efac;}
+        .anime-dark .season-follow-card {border-color:#3b82f6;}
         .anime-dark .anime-watched {background-color:#173b32; border-color:#39745b; color:#e2f5eb;}
         .anime-dark .anime-watched [class*="text-gray-"], .anime-dark .anime-watched a {color:#d1e7dc;}
         .anime-dark .anime-watched .text-green-600 {color:#4ade80;}
@@ -731,7 +760,7 @@ export default function App() {
         {conflict && <div className="p-3 bg-yellow-100 rounded mb-2">有未儲存的修改。<button className="underline ml-2" onClick={()=>downloadBackup(conflict)}>下載未儲存版本</button><button className="underline ml-2" onClick={()=>setConflict(null)}>關閉</button></div>}
         {activeTab === 'towatch' && <ToWatchView list={data?.toWatch || []} highlightId={data?.highlightId} onUpdate={updateData} onDelete={(id, name)=>requestDelete('towatch', id, name)} onEdit={(item)=>setEditingItem({type:'towatch', listId:item.id, item})} onRate={(item)=>setRateModal({isOpen:true, item, source:'towatch'})} />}
         
-        {activeTab === 'seasonal' && <SeasonalView data={data?.seasonal || []} history={data?.history || []} onUpdate={updateData} onImport={(items)=>updateData(prev=>({...prev, toWatch:[...prev.toWatch, ...items]}))} 
+        {activeTab === 'seasonal' && <SeasonalView data={data?.seasonal || []} history={data?.history || []} onUpdate={updateData} onImport={importSeasonFolder} busy={busy} 
             onDelete={(id, name, fid) => requestDelete(fid ? 'seasonal' : 'folder', id, name, fid)} 
             onEdit={(item, fid) => setEditingItem({ type: fid ? 'seasonal' : 'folder', listId: item.id, item, folderId: fid })} 
             onRate={(item)=>setRateModal({isOpen:true, item, source:'seasonal'})} />}
@@ -740,8 +769,8 @@ export default function App() {
       </main>
 
       <div className="fixed bottom-2 left-0 right-0 text-center pointer-events-none pb-[env(safe-area-inset-bottom)]">
-        {/* Version 3.1 */}
-        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.1 ● {sync}</span>
+        {/* Version 3.2 */}
+        <span className="text-[10px] text-gray-400 bg-white/80 px-2 py-0.5 rounded-full shadow-sm backdrop-blur">v3.2 ● {sync}</span>
       </div>
 
       {showTop && <button type="button" aria-label="回到頂端" onClick={()=>window.scrollTo({top:0,behavior:'smooth'})} className="fixed right-4 z-40 bg-indigo-600 text-white rounded-full shadow-lg w-12 h-12 text-2xl" style={{bottom:'calc(2rem + env(safe-area-inset-bottom))'}}>↑</button>}
@@ -885,7 +914,7 @@ function ToWatchView({ list, highlightId, onUpdate, onDelete, onEdit, onRate }) 
   );
 }
 
-function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onRate }) {
+function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onRate, busy }) {
   const [term, setTerm] = useState('');
   const [exp, setExp] = useState({});
   const [batch, setBatch] = useState(false);
@@ -908,7 +937,9 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
     return Object.entries(groups).sort((a, b) => b[0].localeCompare(a[0]));
   }, [filtered]);
   
-  const isWatched = (n) => history.some(h => h.name.replace(/\s/g,'') === n.replace(/\s/g,''));
+  const watchedRecord = n => history.find(h => normalize(h.name)===normalize(n));
+  const isWatched = n => !!watchedRecord(n);
+  const toggleFollowing = (fid,id) => onUpdate(prev => ({...prev,seasonal:prev.seasonal.map(f => f.id===fid ? {...f,items:f.items.map(i => i.id===id && !prev.history.some(h=>normalize(h.name)===normalize(i.name)) ? {...i,following:i.following!==true} : i)} : f)}));
   const toggleSel = (id) => { const s = new Set(sel); if(s.has(id)) s.delete(id); else s.add(id); setSel(s); };
   
   const toggleSelectAll = () => {
@@ -961,14 +992,19 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                     {folders.map(f => {
                         const open = term || batch || exp[f.id];
                         const watched = f.items.filter(i=>isWatched(i.name)).length;
+                        const following = f.items.filter(i=>!isWatched(i.name)&&i.following===true).length;
                         const sorted = [...f.items].sort((a,b) => (isWatched(a.name)===isWatched(b.name)?0:isWatched(a.name)?1:-1));
                         return (
                         <div key={f.id} className="bg-white rounded-lg border overflow-hidden shadow-sm transition-all">
                             <div onClick={()=>!term&&!batch&&setExp(p=>({...p,[f.id]:!p[f.id]}))} className="flex justify-between p-4 bg-white border-b border-gray-100 text-sm font-bold cursor-pointer hover:bg-gray-50 items-center">
-                            <div className="flex items-center gap-3">
+                            <div className="flex items-start gap-2 min-w-0">
                                 <span className={`text-gray-400 transition-transform ${open?'rotate-180':''}`}><Icons.Folder className={`w-5 h-5 ${open?'text-indigo-500':''}`}/></span>
-                                <span className="text-lg text-gray-700">{f.name}</span>
-                                <span className="bg-gray-100 text-gray-500 px-2 py-0.5 rounded-full text-xs">{watched}/{f.items.length}</span>
+                                <div className="min-w-0">
+                                  <span className="text-lg text-gray-700 break-words">{f.name}</span>
+                                  <div className="text-xs font-normal mt-1 flex flex-wrap gap-x-2 gap-y-1">
+                                    <span className="season-done">已看完 {watched}</span><span className="season-following">追番中 {following}</span><span className="text-gray-500">等待 {f.items.length-watched-following}</span>
+                                  </div>
+                                </div>
                             </div>
                             {!term && !batch && (
                                 <div className="flex items-center gap-2">
@@ -976,7 +1012,7 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                                         <button onClick={(e)=>{e.stopPropagation();onEdit(f, null)}} className="p-1.5 hover:bg-gray-200 rounded text-gray-500"><Icons.Edit3 className="w-4 h-4"/></button>
                                         <button onClick={(e)=>{e.stopPropagation();onDelete(f.id, f.name, null)}} className="p-1.5 hover:bg-red-100 rounded text-red-400"><Icons.Trash2 className="w-4 h-4"/></button>
                                     </div>
-                                    <button onClick={(e)=>{e.stopPropagation();onImport(f.items)}} className="flex items-center gap-1 text-blue-600 bg-blue-50 px-3 py-1.5 rounded text-xs hover:bg-blue-100"><Icons.Save className="w-3 h-3"/> 匯入待看</button>
+                                    <button onClick={(e)=>{e.stopPropagation();onImport(f.id)}} disabled={busy} className="flex items-center gap-1 text-blue-600 bg-blue-50 px-3 py-1.5 rounded text-xs hover:bg-blue-100 disabled:opacity-40 whitespace-nowrap"><Icons.Save className="w-3 h-3"/> 匯入待看</button>
                                 </div>
                             )}
                             </div>
@@ -985,8 +1021,8 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                             {!batch && !term && <AddSeasonalItemForm onAdd={(n, note, c)=>add(f.id,n,note,c)} />}
                             
                             <div className="space-y-2 mt-3">{sorted.map(i => (
-                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'anime-watched bg-green-50/80 border-green-200':'bg-white hover:border-indigo-300'}`}>
-                                <div>{batch ? <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div> : (isWatched(i.name)?<Icons.Check className="w-5 h-5 text-green-600"/>:<button onClick={()=>onRate(i)} className="w-5 h-5 border-2 rounded hover:border-green-500 transition-colors"></button>)}</div>
+                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'anime-watched bg-green-50/80 border-green-200':i.following===true?'season-follow-card bg-white':'bg-white hover:border-indigo-300'}`}>
+                                <div>{batch ? <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div> : (isWatched(i.name)?<Icons.Check className="w-5 h-5 text-green-600"/>:<button aria-label="完食評分" disabled={busy} onClick={()=>onRate(i)} className="w-5 h-5 border-2 rounded hover:border-green-500 transition-colors"></button>)}</div>
                                 <div className="flex-1 min-w-0">
                                     <div className="flex justify-between items-center">
                                         {/* 修改：使用 <a> 標籤，並處理 batch 模式 */}
@@ -1009,6 +1045,9 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                                     <div className="flex gap-2 mt-0.5 text-xs text-gray-400">
                                         {i.isCrossSeason && <span className="text-purple-600 bg-purple-100 px-1 rounded">跨</span>}
                                         <span className="truncate">{i.note}</span>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+                                      {isWatched(i.name) ? <><span className="season-done font-semibold">已看完 · {RATING_TIERS.find(t=>t.value===watchedRecord(i.name).rating)?.label || watchedRecord(i.name).rating}</span>{!batch&&<button disabled={busy} onClick={()=>onRate({...watchedRecord(i.name)})} className="border rounded px-2 py-1">修改評分</button>}</> : <><span className={i.following===true?'season-following font-semibold':'text-gray-500'}>{i.following===true?'追番中':'等待完結'}</span>{!batch&&<><button disabled={busy} onClick={()=>toggleFollowing(f.id,i.id)} className="border rounded px-2 py-1 season-following">{i.following===true?'取消追番':'開始追番'}</button><button disabled={busy} onClick={()=>onRate(i)} className="border rounded px-2 py-1 season-done">完食評分</button></>}</>}
                                     </div>
                                 </div>
                                 </div>
