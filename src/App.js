@@ -716,10 +716,14 @@ export default function App() {
         .anime-dark input, .anime-dark textarea, .anime-dark select {background-color:#1f2937;color:#f3f4f6;}
         .season-following {color:#1d4ed8;}
         .season-done {color:#15803d;}
-        .season-follow-card {border-color:#93c5fd;}
+        .season-follow-card {background-color:#e0efff; border-color:#93c5fd; color:#1e3a5f;}
+        .season-follow-card .season-following {color:#1d4ed8;}
         .anime-dark .season-following {color:#93c5fd;}
         .anime-dark .season-done {color:#86efac;}
-        .anime-dark .season-follow-card {border-color:#3b82f6;}
+        .anime-dark .season-follow-card {background-color:#172e4e; border-color:#3b82f6; color:#dbeafe;}
+        .anime-dark .season-follow-card [class*="text-gray-"], .anime-dark .season-follow-card a {color:#dbeafe;}
+        .anime-dark .season-follow-card .season-following {color:#93c5fd;}
+        .anime-dark .season-follow-card [class*="text-red-"] {color:#fca5a5;}
         .anime-dark .anime-watched {background-color:#173b32; border-color:#39745b; color:#e2f5eb;}
         .anime-dark .anime-watched [class*="text-gray-"], .anime-dark .anime-watched a {color:#d1e7dc;}
         .anime-dark .anime-watched .text-green-600 {color:#4ade80;}
@@ -1021,7 +1025,7 @@ function SeasonalView({ data, history, onUpdate, onImport, onDelete, onEdit, onR
                             {!batch && !term && <AddSeasonalItemForm onAdd={(n, note, c)=>add(f.id,n,note,c)} />}
                             
                             <div className="space-y-2 mt-3">{sorted.map(i => (
-                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'anime-watched bg-green-50/80 border-green-200':i.following===true?'season-follow-card bg-white':'bg-white hover:border-indigo-300'}`}>
+                                <div key={i.id} className={`flex gap-3 p-3 rounded-lg border text-sm items-center transition-all ${isWatched(i.name)?'anime-watched bg-green-50/80 border-green-200':i.following===true?'season-follow-card':'bg-white hover:border-indigo-300'}`}>
                                 <div>{batch ? <div onClick={()=>toggleSel(i.id)} className={`w-5 h-5 border rounded flex items-center justify-center cursor-pointer ${sel.has(i.id)?'bg-red-500 border-red-500 text-white':''}`}>{sel.has(i.id)&&<Icons.Check className="w-3 h-3"/>}</div> : (isWatched(i.name)?<Icons.Check className="w-5 h-5 text-green-600"/>:<button aria-label="完食評分" disabled={busy} onClick={()=>onRate(i)} className="w-5 h-5 border-2 rounded hover:border-green-500 transition-colors"></button>)}</div>
                                 <div className="flex-1 min-w-0">
                                     <div className="flex justify-between items-center">
